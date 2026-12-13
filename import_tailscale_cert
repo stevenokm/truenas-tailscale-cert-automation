@@ -22,60 +22,104 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 mkdir -p "$(dirname "$LOG_FILE")"
 touch "$LOG_FILE"
 exec >>"$LOG_FILE" 2>&1
-echo "----- $(date -Is) starting tailscale cert import -----"
+START_SECONDS=$SECONDS
+
+log() {
+  local level="$1"
+  shift
+  printf '%s [%-5s] %s\n' "$(date -Is)" "$level" "$*" >&2
+}
+
+log_output() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    log INFO "  | $line"
+  done
+}
+
+run_logged() {
+  if "$@" 2>&1 | log_output; then
+    return 0
+  else
+    return $?
+  fi
+}
+
+on_error() {
+  local rc="$1"
+  local line="$2"
+  log ERROR "Command failed at line $line (exit=$rc)"
+}
+
+on_exit() {
+  local rc="$1"
+  local level="INFO"
+  if (( rc != 0 )); then
+    level="ERROR"
+  fi
+  log "$level" \
+    "===== run finished rc=$rc duration=$((SECONDS - START_SECONDS))s ====="
+}
+
+trap 'on_error "$?" "$LINENO"' ERR
+trap 'on_exit "$?"' EXIT
+
+log INFO "===== starting tailscale cert import ====="
 
 # Basic dependency checks
-command -v docker >/dev/null || { echo "ERROR: docker not found (PATH=$PATH)"; exit 2; }
-command -v jq >/dev/null || { echo "ERROR: jq not found (PATH=$PATH)"; exit 2; }
-command -v midclt >/dev/null || { echo "ERROR: midclt not found (PATH=$PATH)"; exit 2; }
+command -v docker >/dev/null || { log ERROR "docker not found (PATH=$PATH)"; exit 2; }
+command -v jq >/dev/null || { log ERROR "jq not found (PATH=$PATH)"; exit 2; }
+command -v midclt >/dev/null || { log ERROR "midclt not found (PATH=$PATH)"; exit 2; }
 
 # Ensure container is running
 if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-  echo "ERROR: container '$CONTAINER_NAME' is not running"
-  docker ps --format 'table {{.Names}}\t{{.Status}}'
+  log ERROR "container '$CONTAINER_NAME' is not running"
+  run_logged docker ps --format 'table {{.Names}}\t{{.Status}}'
   exit 2
 fi
 
 # Ensure cert directory exists with safe permissions
 mkdir -p "$HOST_CERT_DIR"
-chmod 700 "$HOST_CERT_DIR" || true
+chmod 700 "$HOST_CERT_DIR" || log WARN "Could not set certificate directory permissions"
 
 # Ensure /certs exists in container (mount check)
 docker exec "$CONTAINER_NAME" sh -lc 'test -d /certs' || {
-  echo "ERROR: /certs missing inside container. Bind-mount HOST_CERT_DIR -> /certs in the container."
+  log ERROR "/certs missing inside container. Bind-mount HOST_CERT_DIR -> /certs in the container."
   exit 2
 }
 
 # Issue/renew cert into /certs (host bind mount)
-echo "Using TS_HOSTNAME: $TS_HOSTNAME"
-docker exec "$CONTAINER_NAME" sh -lc \
+log INFO "Using TS_HOSTNAME: $TS_HOSTNAME"
+run_logged docker exec "$CONTAINER_NAME" sh -lc \
   "tailscale cert --cert-file /certs/ts.crt --key-file /certs/ts.key $TS_HOSTNAME"
 
 # Verify files exist on host
 if [[ ! -s "$CRT" || ! -s "$KEY" ]]; then
-  echo "ERROR: cert files missing/empty: $CRT / $KEY"
-  ls -l "$HOST_CERT_DIR" || true
+  log ERROR "cert files missing/empty: $CRT / $KEY"
+  run_logged ls -l "$HOST_CERT_DIR" || true
   exit 2
 fi
 
 # Use date-based certificate name for easy tracking
 CERT_NAME="tailscale-ui-$(date +%F)"
-echo "Importing certificate as: $CERT_NAME"
+log INFO "Importing certificate as: $CERT_NAME"
 
 # Import into TrueNAS cert store using the Python API client
 CERT_ID="$(python3 "${SCRIPT_DIR}/import_certificate.py" \
   "$CERT_NAME" "$CRT" "$KEY")"
 
 if [[ ! "$CERT_ID" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: could not find imported certificate by name: $CERT_NAME"
+  log ERROR "could not find imported certificate by name: $CERT_NAME"
   exit 2
 fi
 
-echo "Using imported CERT_ID: $CERT_ID"
+log INFO "Using imported CERT_ID: $CERT_ID"
 
 # Apply to Web UI and restart UI
-midclt call system.general.update "$(jq -n --argjson id "$CERT_ID" '{ui_certificate:$id, ui_restart_delay: 1}')"
-midclt call system.general.ui_restart
+log INFO "Applying Web UI certificate ID: $CERT_ID"
+midclt call system.general.update "$(jq -n --argjson id "$CERT_ID" '{ui_certificate:$id, ui_restart_delay: 1}')" >/dev/null
+log INFO "Restarting Web UI"
+run_logged midclt call system.general.ui_restart
 
 # Cleanup: remove old tailscale-ui-* certificates (keep only the one just imported)
 OLD_CERTS="$(midclt call certificate.query | jq -r --argjson keep "$CERT_ID" \
@@ -83,11 +127,11 @@ OLD_CERTS="$(midclt call certificate.query | jq -r --argjson keep "$CERT_ID" \
 
 if [[ -n "$OLD_CERTS" ]]; then
   for old_id in $OLD_CERTS; do
-    echo "Deleting old certificate ID: $old_id"
-    midclt call certificate.delete "$old_id" || echo "WARN: failed to delete cert $old_id"
+    log INFO "Deleting old certificate ID: $old_id"
+    run_logged midclt call certificate.delete "$old_id" || log WARN "failed to delete cert $old_id"
   done
 else
-  echo "No old tailscale-ui certificates to clean up"
+  log INFO "No old tailscale-ui certificates to clean up"
 fi
 
-echo "SUCCESS: applied new UI cert (name=$CERT_NAME id=$CERT_ID)"
+log INFO "SUCCESS: applied new UI cert (name=$CERT_NAME id=$CERT_ID)"
