@@ -10,6 +10,8 @@ if [[ ! -r "$CONFIG_FILE" ]]; then
   exit 2
 fi
 
+# A missing setting in an existing config must never enable cleanup.
+CERT_CLEANUP_ENABLED=0
 source "$CONFIG_FILE"
 
 # Do not execute a fresh checkout until deployment paths are configured.
@@ -219,6 +221,14 @@ log INFO "UI verification address: $VERIFY_ADDRESS"
 log INFO "UI verification timeout: ${VERIFY_TIMEOUT}s"
 log INFO "UI rollback timeout: ${ROLLBACK_TIMEOUT}s"
 
+case "$CERT_CLEANUP_ENABLED" in
+  0|1) ;;
+  *)
+    log ERROR "CERT_CLEANUP_ENABLED must be 0 or 1"
+    exit 2
+    ;;
+esac
+
 if ! require_no_pending_rollback; then
   log ERROR "Cannot safely start certificate renewal"
   exit 2
@@ -344,8 +354,14 @@ if [[ "$(get_ui_state)" != "$UI_STATE" ]]; then
   exit 2
 fi
 
-timeout -k 2s 15s midclt call system.general.update "$UI_PAYLOAD" >/dev/null
-log INFO "UI configuration updated; automatic rollback requested"
+if timeout -k 2s 15s midclt call system.general.update "$UI_PAYLOAD" >/dev/null; then
+  log INFO "UI configuration updated; automatic rollback requested"
+else
+  update_rc=$?
+  log ERROR "UI update failed or timed out (exit=$update_rc); state may have changed"
+  log WARN "No retry, checkin or cleanup. Check configured ID and rollback countdown via SSH/console (previous=$ACTIVE_CERT_ID, requested=$CERT_ID)"
+  exit "$update_rc"
+fi
 
 # Allow the scheduled restart to begin, then confirm only after verified TLS.
 sleep 3
@@ -371,6 +387,11 @@ log INFO "UI configuration confirmed successfully"
 # =========================
 # SAFE CERTIFICATE CLEANUP
 # =========================
+
+if [[ "$CERT_CLEANUP_ENABLED" == 0 ]]; then
+  log INFO "SUCCESS: applied and verified UI cert (name=$CERT_NAME id=$CERT_ID); cleanup disabled"
+  exit 0
+fi
 
 log INFO "Preserving active certificate ID: $CERT_ID"
 log INFO "Preserving previous certificate ID: $ACTIVE_CERT_ID"

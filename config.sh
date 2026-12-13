@@ -29,6 +29,9 @@ VERIFY_ADDRESS="127.0.0.1"
 VERIFY_TIMEOUT=60
 ROLLBACK_TIMEOUT=180
 
+# Keep older entries during testing and until a distinct-leaf rotation is verified.
+CERT_CLEANUP_ENABLED=0
+
 # =========================
 # END USER CONFIG
 # =========================

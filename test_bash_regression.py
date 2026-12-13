@@ -56,7 +56,11 @@ elif method == 'system.general.config':
 elif method == 'system.general.update':
     assert json.loads(params[0]) == {'ui_certificate': 43, 'ui_restart_delay': 1, 'rollback_timeout': 90}
     if s.get('update_fail'): sys.exit(4)
-    s['active'] = 43; s['pending'] = s.get('confirmation_window', 80); save(); out({})
+    s['active'] = 43
+    if s.get('update_fail_after_save'):
+        save()
+        sys.exit(4)
+    s['pending'] = s.get('confirmation_window', 80); save(); out({})
 elif method == 'system.general.checkin':
     if s.get('checkin_fail'): sys.exit(4)
     s['pending'] = None; save(); out(None)
@@ -161,7 +165,11 @@ ROLLBACK_TIMEOUT=90
             {'id':41,'name':'tailscale-ui-2026-01-01'}, {'id':40,'name':'tailscale-ui-'+'c'*64},
             {'id':7,'name':'truenas_default'}, {'id':8,'name':'tailscale-ui-manual'}]}
 
-    def run_flow(self, **changes):
+    def set_cleanup(self, value):
+        with (self.work/'config.sh').open('a') as f:
+            f.write(f'CERT_CLEANUP_ENABLED="{value}"\n')
+
+    def run_flow(self, *, expect_mock=True, **changes):
         self.scenario.update(changes); self.state.write_text(json.dumps(self.scenario))
         result = subprocess.run(['/bin/bash', str(self.work/'import_tailscale_cert')],
                                 cwd='/', env=self.env, capture_output=True, text=True, timeout=90)
@@ -176,7 +184,7 @@ ROLLBACK_TIMEOUT=90
         # to pass just because the script aborted before reaching the mock.
         invalid_config = ('ROLLBACK_TIMEOUT=20' in (self.work/'config.sh').read_text()
                           or 'RENEW_BEFORE_DAYS=7' in (self.work/'config.sh').read_text())
-        if result.returncode != 75 and not invalid_config:
+        if expect_mock and result.returncode != 75 and not invalid_config:
             self.assertTrue(self.calls, 'No mocked command reached.\n' + self.logs)
             self.assertEqual(self.calls[0], ['midclt', 'call', 'system.general.checkin_waiting'], self.logs)
         return result.returncode
@@ -200,6 +208,7 @@ ROLLBACK_TIMEOUT=90
         self.assertIn('skipping UI restart and cleanup', self.logs)
 
     def test_successful_activation_and_retention(self):
+        self.set_cleanup(1)
         rc = self.run_flow(); self.assertEqual(rc, 0, self.logs)
         self.assertEqual(len(self.calls_for('system.general.update')), 1)
         self.assertFalse(self.calls_for('system.general.ui_restart'))
@@ -210,6 +219,33 @@ ROLLBACK_TIMEOUT=90
         self.assertEqual({c[-2] for c in deletes}, {'40','41'})
         self.assertTrue(all(c[-1]=='false' and '-j' in c and self.calls.index(c)>checkin for c in deletes))
         self.assertEqual({c['id'] for c in self.result_state['certs']}, {43,42,7,8})
+
+    def test_default_activation_skips_cleanup(self):
+        self.env['CERT_CLEANUP_ENABLED'] = '1'  # Only config.sh opts in.
+        self.assertEqual(self.run_flow(), 0, self.logs)
+        self.assertEqual(self.result_state['active'], 43)
+        self.assertIsNone(self.result_state['pending'])
+        self.assertEqual(len(self.calls_for('system.general.checkin')), 1, self.logs)
+        self.assertFalse(self.calls_for('certificate.query'), self.logs)
+        self.assertFalse(self.calls_for('certificate.delete'), self.logs)
+        self.assertEqual(self.result_state['certs'], self.scenario['certs'])
+        self.assertIn('cleanup disabled', self.logs)
+
+    def test_restore_from_temporary_record_skips_cleanup(self):
+        self.set_cleanup(0)
+        certs = self.scenario['certs'] + [{'id':44,'name':'stage6-activation-test'}]
+        self.assertEqual(self.run_flow(active=44, certs=certs), 0, self.logs)
+        self.assertEqual(self.result_state['active'], 43)
+        self.assertEqual(len(self.calls_for('system.general.checkin')), 1, self.logs)
+        self.assertFalse(self.calls_for('certificate.query'), self.logs)
+        self.assertFalse(self.calls_for('certificate.delete'), self.logs)
+        self.assertEqual(self.result_state['certs'], certs)
+
+    def test_invalid_cleanup_flag(self):
+        self.set_cleanup('bad')
+        self.assertEqual(self.run_flow(expect_mock=False), 2, self.logs)
+        self.assertEqual(self.calls, [])
+        self.assertIn('CERT_CLEANUP_ENABLED must be 0 or 1', self.logs)
 
     def test_pending_rollback(self):
         self.assertNotEqual(self.run_flow(pending=45), 0); self.assert_no_mutation()
@@ -275,6 +311,17 @@ ROLLBACK_TIMEOUT=90
         self.assertNotEqual(self.run_flow(update_fail=True),0); self.assert_no_confirmation_or_cleanup()
         self.assertTrue(self.calls_for('system.general.update'), self.logs)
 
+    def test_update_failure_after_save_never_retries_or_cleans_up(self):
+        self.set_cleanup(1)
+        self.assertEqual(self.run_flow(update_fail_after_save=True), 4, self.logs)
+        self.assertEqual(self.result_state['active'], 43)
+        self.assertIsNone(self.result_state['pending'])
+        self.assertEqual(len(self.calls_for('system.general.update')), 1, self.logs)
+        self.assert_no_confirmation_or_cleanup()
+        self.assertFalse(self.calls_for('certificate.query'), self.logs)
+        self.assertIn('state may have changed', self.logs)
+        self.assertIn('configured ID and rollback countdown', self.logs)
+
     def test_retry_then_confirm(self):
         rc=self.run_flow(fail_first=1); self.assertEqual(rc,0,self.logs)
         self.assertGreaterEqual(len(self.calls_for('verify_ui_certificate.py')),2)
@@ -305,6 +352,7 @@ ROLLBACK_TIMEOUT=90
         self.assertTrue(self.calls_for('system.general.checkin'), self.logs)
 
     def test_delete_failure_nonfatal(self):
+        self.set_cleanup(1)
         rc=self.run_flow(delete_fail=True); self.assertEqual(rc,0,self.logs)
         self.assertEqual(len(self.result_state['certs']),6); self.assertIn('Failed to delete certificate',self.logs)
 
