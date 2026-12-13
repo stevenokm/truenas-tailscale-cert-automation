@@ -73,17 +73,11 @@ fi
 CERT_NAME="tailscale-ui-$(date +%F)"
 echo "Importing certificate as: $CERT_NAME"
 
-# Import into TrueNAS cert store
-midclt call certificate.create "$(jq -n \
-  --arg n "$CERT_NAME" \
-  --rawfile c "$CRT" \
-  --rawfile k "$KEY" \
-  '{name:$n, create_type:"CERTIFICATE_CREATE_IMPORTED", certificate:$c, privatekey:$k}')" >/dev/null || true
+# Import into TrueNAS cert store using the Python API client
+CERT_ID="$(python3 "$(dirname "${BASH_SOURCE[0]}")/import_certificate.py" \
+  "$CERT_NAME" "$CRT" "$KEY")"
 
-CERT_ID="$(midclt call certificate.query | jq -r --arg n "$CERT_NAME" \
-  '.[] | select(.name==$n) | .id' | tail -n 1)"
-
-if [[ -z "${CERT_ID:-}" || "$CERT_ID" == "null" ]]; then
+if [[ ! "$CERT_ID" =~ ^[0-9]+$ ]]; then
   echo "ERROR: could not find imported certificate by name: $CERT_NAME"
   exit 2
 fi
