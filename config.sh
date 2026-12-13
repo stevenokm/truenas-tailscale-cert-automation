@@ -2,7 +2,6 @@
 
 # =========================
 # USER CONFIG (REQUIRED)
-# Fill these in with YOUR values.
 # =========================
 
 # 1) Docker container name that runs tailscaled
@@ -24,6 +23,11 @@ MIN_VALIDITY_DAYS=14
 
 # Request renewal when the remaining validity is insufficient.
 RENEW_BEFORE_DAYS=21
+
+# Web UI certificate deployment safety
+VERIFY_ADDRESS="127.0.0.1"
+VERIFY_TIMEOUT=60
+ROLLBACK_TIMEOUT=180
 
 # =========================
 # END USER CONFIG

@@ -2,6 +2,10 @@
 set -euo pipefail
 umask 077
 
+# =========================
+# ARGUMENT VALIDATION
+# =========================
+
 fail() {
   printf 'ERROR: %s\n' "$*" >&2
   exit 1
@@ -17,18 +21,28 @@ HOSTNAME="$3"
 CA_FILE="$4"
 MIN_VALIDITY_DAYS="$5"
 
-[[ -s "$CRT" && -s "$KEY" && -r "$CA_FILE" ]] \
-  || fail 'Missing certificate, key or CA bundle'
+[[ -s "$CRT" && -s "$KEY" && -r "$CA_FILE" ]] ||
+  fail 'Missing certificate, key or CA bundle'
 
-[[ -n "$HOSTNAME" ]] || fail 'Empty hostname'
+[[ -n "$HOSTNAME" ]] ||
+  fail 'Empty hostname'
 
-[[ "$MIN_VALIDITY_DAYS" =~ ^([0-9]|[1-9][0-9]|[1-3][0-9][0-9])$ ]] \
-  || fail 'Invalid minimum validity (use 0-399 days)'
+[[ "$MIN_VALIDITY_DAYS" =~ ^([0-9]|[1-9][0-9]|[1-3][0-9][0-9])$ ]] ||
+  fail 'Invalid minimum validity (use 0-399 days)'
+
+# =========================
+# TEMPORARY WORKSPACE
+# =========================
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
-# Split for verification only; never modify the original bundle.
+# =========================
+# PEM BUNDLE VALIDATION
+# =========================
+
+# Split for verification only.
+# Never modify the original PEM bundle.
 awk -v dir="$WORK_DIR" '
   { sub(/\r$/, "") }
 
@@ -63,34 +77,45 @@ awk -v dir="$WORK_DIR" '
 LEAF="$WORK_DIR/cert-1.pem"
 CHAIN="$WORK_DIR/chain.pem"
 
-: > "$CHAIN"
+: >"$CHAIN"
 
 for cert in "$WORK_DIR"/cert-*.pem; do
-  openssl x509 -in "$cert" -noout \
-    || fail 'Invalid X.509 certificate in PEM bundle'
+  openssl x509 -in "$cert" -noout ||
+    fail 'Invalid X.509 certificate in PEM bundle'
 
-  [[ "$cert" == "$LEAF" ]] \
-    || cat "$cert" >> "$CHAIN"
+  [[ "$cert" == "$LEAF" ]] ||
+    cat "$cert" >>"$CHAIN"
 done
 
-# Compare the public keys, independently of the key algorithm.
+# =========================
+# PRIVATE KEY VALIDATION
+# =========================
+
 openssl x509 -in "$LEAF" -pubkey -noout |
   openssl pkey -pubin -outform DER \
-    > "$WORK_DIR/cert.pub" \
-  || fail 'Cannot extract certificate public key'
+    >"$WORK_DIR/cert.pub" ||
+  fail 'Cannot extract certificate public key'
 
 openssl pkey -in "$KEY" -passin pass: \
   -pubout -outform DER \
-  > "$WORK_DIR/key.pub" \
-  || fail 'Cannot read private key'
+  >"$WORK_DIR/key.pub" ||
+  fail 'Cannot read private key'
 
-cmp -s "$WORK_DIR/cert.pub" "$WORK_DIR/key.pub" \
-  || fail 'Certificate/private key mismatch'
+cmp -s "$WORK_DIR/cert.pub" "$WORK_DIR/key.pub" ||
+  fail 'Certificate/private key mismatch'
+
+# =========================
+# EXPIRATION VALIDATION
+# =========================
 
 openssl x509 -in "$LEAF" \
   -checkend "$((MIN_VALIDITY_DAYS * 86400))" \
-  -noout \
-  || fail 'Certificate expires too soon'
+  -noout ||
+  fail 'Certificate expires too soon'
+
+# =========================
+# CHAIN AND HOSTNAME VALIDATION
+# =========================
 
 verify_args=(
   -CAfile "$CA_FILE"
@@ -104,8 +129,12 @@ if [[ -s "$CHAIN" ]]; then
   verify_args+=(-untrusted "$CHAIN")
 fi
 
-openssl verify "${verify_args[@]}" "$LEAF" \
-  || fail 'Certificate chain or hostname validation failed'
+openssl verify "${verify_args[@]}" "$LEAF" ||
+  fail 'Certificate chain or hostname validation failed'
+
+# =========================
+# VALIDATION SUMMARY
+# =========================
 
 printf 'Certificate validation passed\n'
 
