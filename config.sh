@@ -18,6 +18,10 @@ HOST_CERT_DIR="__HOST_CERT_DIR__"
 # 4) Where to write logs (should be writable by root)
 LOG_FILE="__LOG_FILE__"
 
+# Certificate validation settings
+CA_FILE="/etc/ssl/certs/ca-certificates.crt"
+MIN_VALIDITY_DAYS=14
+
 # =========================
 # END USER CONFIG
 # =========================

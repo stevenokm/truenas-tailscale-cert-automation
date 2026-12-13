@@ -71,6 +71,8 @@ command -v docker >/dev/null || { log ERROR "docker not found (PATH=$PATH)"; exi
 command -v jq >/dev/null || { log ERROR "jq not found (PATH=$PATH)"; exit 2; }
 command -v midclt >/dev/null || { log ERROR "midclt not found (PATH=$PATH)"; exit 2; }
 
+command -v openssl >/dev/null || { log ERROR "openssl not found (PATH=$PATH)"; exit 2; }
+
 # Ensure container is running
 if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
   log ERROR "container '$CONTAINER_NAME' is not running"
@@ -99,6 +101,17 @@ if [[ ! -s "$CRT" || ! -s "$KEY" ]]; then
   run_logged ls -l "$HOST_CERT_DIR" || true
   exit 2
 fi
+
+# Validate certificate before importing into TrueNAS.
+log INFO "Validating certificate and private key"
+
+if ! run_logged /bin/bash "${SCRIPT_DIR}/validate_certificate.sh" \
+  "$CRT" "$KEY" "$TS_HOSTNAME" "$CA_FILE" "$MIN_VALIDITY_DAYS"; then
+  log ERROR "Certificate validation failed; TrueNAS configuration unchanged"
+  exit 2
+fi
+
+log INFO "Certificate validation completed successfully"
 
 # Use date-based certificate name for easy tracking
 CERT_NAME="tailscale-ui-$(date +%F)"
