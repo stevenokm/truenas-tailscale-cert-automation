@@ -22,6 +22,9 @@ LOG_FILE="__LOG_FILE__"
 CA_FILE="/etc/ssl/certs/ca-certificates.crt"
 MIN_VALIDITY_DAYS=14
 
+# Request renewal when the remaining validity is insufficient.
+RENEW_BEFORE_DAYS=21
+
 # =========================
 # END USER CONFIG
 # =========================

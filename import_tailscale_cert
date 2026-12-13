@@ -73,6 +73,18 @@ command -v midclt >/dev/null || { log ERROR "midclt not found (PATH=$PATH)"; exi
 
 command -v openssl >/dev/null || { log ERROR "openssl not found (PATH=$PATH)"; exit 2; }
 
+# Validate renewal configuration.
+if [[ ! "$RENEW_BEFORE_DAYS" =~ ^([1-9]|[1-5][0-9]|60)$ ||
+      ! "$MIN_VALIDITY_DAYS" =~ ^(0|[1-9][0-9]{0,2})$ ]] ||
+   (( RENEW_BEFORE_DAYS <= MIN_VALIDITY_DAYS )); then
+  log ERROR "Invalid renewal configuration"
+  log ERROR "Require 0 <= MIN_VALIDITY_DAYS < RENEW_BEFORE_DAYS <= 60"
+  exit 2
+fi
+
+log INFO "Renewal threshold: ${RENEW_BEFORE_DAYS} days"
+log INFO "Minimum accepted validity: ${MIN_VALIDITY_DAYS} days"
+
 # Ensure container is running
 if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
   log ERROR "container '$CONTAINER_NAME' is not running"
@@ -92,8 +104,26 @@ docker exec "$CONTAINER_NAME" sh -lc 'test -d /certs' || {
 
 # Issue/renew cert into /certs (host bind mount)
 log INFO "Using TS_HOSTNAME: $TS_HOSTNAME"
-run_logged docker exec "$CONTAINER_NAME" sh -lc \
-  "tailscale cert --cert-file /certs/ts.crt --key-file /certs/ts.key $TS_HOSTNAME"
+
+CERT_ARGS=(
+  --cert-file /certs/ts.crt
+  --key-file /certs/ts.key
+)
+
+# Detect --min-validity support.
+CERT_HELP="$(docker exec "$CONTAINER_NAME" \
+  tailscale cert --help 2>&1)" || true
+
+if [[ "$CERT_HELP" == *"-min-validity"* ]]; then
+  RENEW_HOURS="$((RENEW_BEFORE_DAYS * 24))h"
+  CERT_ARGS+=(--min-validity "$RENEW_HOURS")
+  log INFO "Requesting minimum validity: $RENEW_HOURS"
+else
+  log WARN "Tailscale --min-validity unavailable; using default renewal policy"
+fi
+
+run_logged docker exec "$CONTAINER_NAME" \
+  tailscale cert "${CERT_ARGS[@]}" "$TS_HOSTNAME"
 
 # Verify files exist on host
 if [[ ! -s "$CRT" || ! -s "$KEY" ]]; then
@@ -113,8 +143,21 @@ fi
 
 log INFO "Certificate validation completed successfully"
 
-# Use date-based certificate name for easy tracking
-CERT_NAME="tailscale-ui-$(date +%F)"
+# Generate a deterministic name from the certificate bundle.
+CERT_HASH="$(openssl crl2pkcs7 \
+  -nocrl -certfile "$CRT" -outform DER |
+  openssl dgst -sha256 -r)"
+
+CERT_HASH="${CERT_HASH%% *}"
+
+if [[ ! "$CERT_HASH" =~ ^[a-f0-9]{64}$ ]]; then
+  log ERROR "Could not calculate certificate bundle fingerprint"
+  exit 2
+fi
+
+CERT_NAME="tailscale-ui-${CERT_HASH}"
+
+log INFO "Certificate bundle SHA256: $CERT_HASH"
 log INFO "Importing certificate as: $CERT_NAME"
 
 # Import into TrueNAS cert store using the Python API client
@@ -127,6 +170,29 @@ if [[ ! "$CERT_ID" =~ ^[0-9]+$ ]]; then
 fi
 
 log INFO "Using imported CERT_ID: $CERT_ID"
+
+# Determine the currently configured Web UI certificate.
+ACTIVE_CERT_ID="$(midclt call system.general.config |
+  jq -r '
+    if .ui_certificate == null then
+      "none"
+    else
+      (.ui_certificate.id |
+        if type == "number" and . > 0 and floor == . then
+          tostring
+        else
+          error("Invalid UI certificate ID")
+        end)
+    end
+  ')"
+
+log INFO "Current Web UI certificate ID: $ACTIVE_CERT_ID"
+
+if [[ "$ACTIVE_CERT_ID" == "$CERT_ID" ]]; then
+  log INFO "Certificate already active: $CERT_ID"
+  log INFO "SUCCESS: certificate unchanged; skipping UI restart and cleanup"
+  exit 0
+fi
 
 # Apply to Web UI and restart UI
 log INFO "Applying Web UI certificate ID: $CERT_ID"
